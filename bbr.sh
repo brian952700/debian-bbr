@@ -6,8 +6,6 @@ export PATH
 #   System  : Debian 12 / 13 and later
 #   Desc    : BBR一键加速 + TCP深度调优
 #   Version : 3.4.0-debian
-#   Author  : VPS值得买
-#   测评网站    : https://vpszdm.com
 #=================================================
 
 # 终端显示：交互终端自动启用颜色，日志/重定向默认纯文本。
@@ -64,7 +62,6 @@ banner() {
     printf '  %sDEBIAN  /  BBR + TCP%s\n' "$BOLD$CYAN" "$PLAIN"
     printf '  网络配置助手  %sv%s%s\n' "$DIM" "$sh_ver" "$PLAIN"
     printf '\n  Debian 12 / 13 及以上 · TCP 自动适配\n'
-    printf '  %s基于 VPS值得买原脚本修改 · vpszdm.com%s\n' "$DIM" "$PLAIN"
     hr
 }
 
