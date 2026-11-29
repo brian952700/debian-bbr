@@ -4,21 +4,22 @@
 
 基于用户提供的 VPS值得买 `bbr.sh` 修改，保留原作者署名及网站 https://vpszdm.com 。原文件未提供许可证，本仓库未另行添加许可证。
 
-## 一键下载安装并打开菜单
+## 安装 bbr 快捷命令
 
-在 Debian 的 root SSH 终端执行（先下载成功，再运行，交互输入保留给菜单）：
-
-```bash
-apt-get update && apt-get install -y curl ca-certificates && curl -fL --retry 3 https://raw.githubusercontent.com/brian952700/debian-bbr/main/bbr.sh -o /root/bbr.sh && bash /root/bbr.sh
-```
-
-已有 curl 和 CA 证书时：
+在 Debian 的 root SSH 终端执行一次。若缺少 curl，请先运行 `apt-get update && apt-get install -y curl ca-certificates`。
 
 ```bash
-curl -fL --retry 3 https://raw.githubusercontent.com/brian952700/debian-bbr/main/bbr.sh -o /root/bbr.sh && bash /root/bbr.sh
+(
+  set -e
+  tmp=$(mktemp)
+  trap 'rm -f -- "$tmp"' EXIT
+  curl -fL --retry 3 --output "$tmp" https://raw.githubusercontent.com/brian952700/debian-bbr/main/bbr.sh
+  bash -n "$tmp"
+  install -m 0755 "$tmp" /usr/local/bin/bbr
+)
 ```
 
-后续直接执行 `bash /root/bbr.sh`。不使用 `curl | bash`，因为脚本需要交互输入。
+安装后，输入 `bbr` 就会显示运行状态和管理菜单。选择 `5` 可刷新状态并查看网络诊断。普通用户可运行 `sudo /usr/local/bin/bbr`。需要更新时，重新执行上面的安装命令。
 
 菜单：
 
