@@ -9,17 +9,10 @@
 在 Debian 的 root SSH 终端执行一次。若缺少 curl，请先运行 `apt-get update && apt-get install -y curl ca-certificates`。
 
 ```bash
-(
-  set -e
-  tmp=$(mktemp)
-  trap 'rm -f -- "$tmp"' EXIT
-  curl -fL --retry 3 --output "$tmp" https://raw.githubusercontent.com/brian952700/debian-bbr/main/bbr.sh
-  bash -n "$tmp"
-  install -m 0755 "$tmp" /usr/local/bin/bbr
-)
+curl -fsSL https://raw.githubusercontent.com/brian952700/debian-bbr/main/bbr.sh -o bbr.sh && install -m 755 bbr.sh /usr/local/bin/bbr && bbr
 ```
 
-安装后，输入 `bbr` 就会显示运行状态和管理菜单。选择 `5` 可刷新状态并查看网络诊断。普通用户可运行 `sudo /usr/local/bin/bbr`。需要更新时，重新执行上面的安装命令。
+安装完成后会立即显示运行状态和管理菜单。以后输入 `bbr` 即可重新打开。选择 `5` 可刷新状态并查看网络诊断。普通用户可运行 `sudo /usr/local/bin/bbr`。需要更新时，重新执行上面的安装命令。
 
 菜单：
 
