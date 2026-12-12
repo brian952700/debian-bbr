@@ -308,6 +308,14 @@ previous_files=("$tmp"/preserve/*/previous.conf)
 apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/concurrent"
 [[ ! -s $tmp/auto-writes && ! -d $tmp/concurrent ]]
 
+# A signal immediately after rename must keep disk and runtime in sync.
+echo 0 > "$tmp/auto-state"
+mv() { command mv "$@" || return 1; kill -HUP "$BASHPID"; }
+if apply_auto_tcp_plan "$plan" "$tmp/conf/committed.conf" "$tmp/post-commit"; then fail 'HUP did not interrupt'; fi
+unset -f mv
+grep -Fxq "$plan" "$tmp/conf/committed.conf" || fail 'new config missing'
+[[ $(cat "$tmp/auto-state") == 1 ]] || fail 'post-commit signal rolled back a saved value'
+
 # No system writes, package installs or remote queries just to display the menu.
 apt-get() { fail 'unexpected APT call'; }
 ensure_tools() { fail 'unexpected dependency check'; }
@@ -360,7 +368,7 @@ show_menu > "$tmp/auto-menu" <<'EOF'
 2
 0
 EOF
-grep -q '已开启，无需调整' "$tmp/auto-menu"
+grep -q '已开启，无需调整。$' "$tmp/auto-menu"
 grep -q '已退出' "$tmp/auto-menu"
 echo 'PASS: signal rollback, saved values, narrow and wide layouts, zero-input TCP'
 # Ordinary redraws reuse status; explicit refresh fetches a new snapshot.
