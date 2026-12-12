@@ -260,13 +260,16 @@ configure_settings() (
     mkdir -p -- "$directory" "$root" || return 1
     staged=$(mktemp -- "$directory/.debian-bbr.XXXXXXXX") || exit 1
     # mv 成功后临时文件消失，即使信号在下一条命令前到达也视为已提交。
-    trap 'trap "" HUP INT TERM
+    finish_config() {
+        trap '' HUP INT TERM
         if (( ! committed )) && ! { (( replacing )) && [[ ! -e $staged ]]; }; then
             if (( queue_changed )); then restore_setting "$qdisc_key" "$before_queue" || true; fi
             if (( changed )); then restore_setting "$key" "$before" || true; fi
             if [[ -n $state_dir ]]; then ui_detail "备份：$state_dir"; fi
         fi
-        if [[ -e $staged ]]; then rm -f -- "$staged"; fi' EXIT
+        if [[ -e $staged ]]; then rm -f -- "$staged"; fi
+    }
+    trap finish_config EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -474,6 +477,7 @@ tcp_tune() {
     case "$tcp_auto" in
         1) last_result='接收调节已开启，无需调整。' ;;
         0)
+            ui_section 'TCP 自动调优'
             if with_sysctl_lock apply_auto_tcp_plan "$auto_key = 1" /etc/sysctl.d/99-tcp-auto.conf /var/backups; then
                 read_tcp_auto
                 if [[ $tcp_auto == 1 ]]; then
@@ -750,7 +754,7 @@ render_menu() {
 }
 
 show_menu() {
-    local choice menu='' last_result='' feedback_color='' action
+    local choice menu='' last_result='' feedback_color='' action feedback
     while true; do
         if (( ${resize_pending:-0} )); then
             ui_size
@@ -758,7 +762,11 @@ show_menu() {
             menu=''
         fi
         if [[ -z $menu ]]; then menu=$(render_menu) || return 1; fi
-        printf '%s\n%s  %s›%s 请选择 [0-5] ' "$menu" "${last_result:+$feedback_color  $last_result$PLAIN$'\n'}" "$CYAN" "$PLAIN"
+        feedback=''
+        if [[ -n $last_result ]]; then
+            printf -v feedback '  %s%s%s\n' "$feedback_color" "$last_result" "$PLAIN"
+        fi
+        printf '%s\n%s  %s›%s 请选择 [0-5] ' "$menu" "$feedback" "$CYAN" "$PLAIN"
         IFS= read -r choice || return 0
         last_result='' feedback_color=$CYAN
         case "$choice" in
@@ -770,7 +778,7 @@ show_menu() {
             0) printf '\n'; info '已退出。'; return 0 ;;
             *) last_result='请输入 0 到 5 之间的编号。'; feedback_color=$YELLOW; continue ;;
         esac
-        ui_section "$action"
+        if [[ $choice != 2 ]]; then ui_section "$action"; fi
         case "$choice" in
             1) with_sysctl_lock enable_bbr ;;
             2) tcp_tune ;;
