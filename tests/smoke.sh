@@ -7,14 +7,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 for version in 12 12.9 13 13.1 14 20; do
     is_supported_system debian "$version" || fail "rejected Debian $version"
 done
-for version in 11 10 '' sid testing invalid; do
+for version in 11 10 '' sid testing invalid 13.testing 12.; do
     if is_supported_system debian "$version"; then fail "accepted Debian $version"; fi
 done
 for id in ubuntu centos rhel fedora linuxmint; do
     if is_supported_system "$id" 24; then fail "accepted $id"; fi
 done
 check_system
-[[ "$OS" == debian ]] || fail 'wrong OS'
+[[ -n "$VER" && -n "$ARCH" && -n "$KERNEL_RELEASE" ]] || fail 'missing system info'
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -33,7 +33,10 @@ reset_bbr_test() {
 sysctl() {
     local key="${2%%=*}" value="${2#*=}"
     case "$1" in
-        -n) cat -- "$tmp/$key" ;;
+        -n)
+            if [[ ${BBR_TEST_MODE:-ok} == unreadable_queue && $key == "$bbr_qdisc_key" ]]; then return 1; fi
+            cat -- "$tmp/$key"
+            ;;
         -w)
             printf '%s\n' "$2" >> "$tmp/bbr-writes"
             case "${BBR_TEST_MODE:-ok}:$value" in
@@ -78,6 +81,25 @@ grep -Fxq "$bbr_qdisc_key = fq" "$bbr_conf" || fail 'verified fq missing from co
 : > "$tmp/bbr-writes"
 enable_bbr "$bbr_conf" "$tmp/backup-bbr-repeat"
 [[ ! -s "$tmp/bbr-writes" && ! -e "$tmp/backup-bbr-repeat" ]] || fail 'unchanged settings re-applied on repeat'
+for mode in deny_fq unreadable_queue missing_fq_readback; do
+    reset_bbr_test
+    printf '%s\n' '-net/core/default_qdisc = fq_codel' >> "$bbr_conf"
+    BBR_TEST_MODE=$mode enable_bbr "$bbr_conf" "$tmp/$mode"
+    grep -Fxq -- '-net/core/default_qdisc = fq_codel' "$bbr_conf" || fail 'old queue rule lost'
+    grep -Fxq "$bbr_cc_key = bbr" "$bbr_conf" || fail 'BBR missing after queue skip'
+    cp -a "$bbr_conf" "$tmp/after-$mode"
+    BBR_TEST_MODE=$mode enable_bbr "$bbr_conf" "$tmp/repeat-$mode"
+    cmp -s "$bbr_conf" "$tmp/after-$mode" || fail 'repeat changed the existing config'
+    ! compgen -G "$tmp/repeat-$mode/debian-bbr.*" >/dev/null || fail 'duplicate backup'
+done
+
+reset_bbr_test
+mv() { kill -HUP "$BASHPID"; }
+if enable_bbr "$bbr_conf" "$tmp/hup-bbr"; then fail 'HUP was ignored'; fi
+unset -f mv
+[[ $(cat "$tmp/$bbr_cc_key") == cubic && $(cat "$tmp/$bbr_qdisc_key") == fq_codel ]] || fail 'HUP rollback failed'
+cmp -s "$bbr_conf" "$tmp/bbr-before.conf" || fail 'HUP replaced config'
+! compgen -G "${bbr_conf%/*}/.debian-bbr.*" >/dev/null || fail 'orphaned BBR staging file'
 echo 'PASS: BBR and fq verification, rollback and idempotence'
 
 # Running kernel identification, flavour retention and APT's simulated plan.
@@ -207,11 +229,24 @@ EOF
 effective_memory() { echo '2048 600'; }
 ip() { return 0; }
 tc() { return 0; }
+ss() { return 0; }
 detect_network
 [[ "$DETECT_SAMPLES $DETECT_MEDIAN_MS $DETECT_P75_MS" == '5 200.000 250.000' ]] || fail 'diagnostic result'
 read_socket_details() { return 124; }
 detect_network
 [[ "$DETECT_SAMPLES" == 0 ]] || fail 'ss timeout not handled'
+read_socket_details() {
+    awk 'BEGIN {for (i=1; i<=50000; ++i) print "0 0 192.0.2.1:443 198.51.100.1:50000\n    bbr rtt:32/1"}'
+}
+detect_network
+[[ "$DETECT_SAMPLES $DETECT_MEDIAN_MS" == '512 32.000' ]] || fail 'early close discarded valid samples'
+read_socket_details() { printf '    bbr rtt:20/2\n'; return 141; }
+detect_network
+[[ $DETECT_SAMPLES == 0 ]] || fail 'unexpected SIGPIPE accepted'
+read_socket_details() { printf '    bbr rtt:20/2\n'; return 124; }
+detect_network
+[[ $DETECT_SAMPLES == 0 ]] || fail 'partial timeout accepted'
+
 sysctl() {
     if [[ "$1" == -n ]]; then
         [[ ${AUTO_MODE:-ok} != unreadable ]] || return 1
@@ -226,16 +261,7 @@ sysctl() {
     fi
 }
 echo 0 > "$tmp/auto-state"
-plan=$(build_auto_tcp_plan)
-[[ "$plan" == 'net.ipv4.tcp_moderate_rcvbuf = 1' ]] || fail 'disabled auto tuning not detected'
-echo 1 > "$tmp/auto-state"
-[[ -z $(build_auto_tcp_plan) ]] || fail 'already enabled not skipped'
-echo unexpected > "$tmp/auto-state"
-[[ -z $(build_auto_tcp_plan) ]] || fail 'unknown value not skipped'
-AUTO_MODE=unreadable
-[[ -z $(build_auto_tcp_plan) ]] || fail 'unreadable value not skipped'
-AUTO_MODE=ok
-echo 0 > "$tmp/auto-state"
+plan='net.ipv4.tcp_moderate_rcvbuf = 1'
 mkdir -p "$tmp/conf"
 apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/backups" < /dev/null
 [[ $(cat "$tmp/auto-state") == 1 ]] || fail 'auto tuning not enabled'
@@ -259,6 +285,34 @@ if apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/save-failure" < /dev/
 [[ $(cat "$tmp/conf/auto.conf") == 'previous config' ]] || fail 'save failure changed persistence'
 unset -f mv
 
+for signal in HUP TERM INT; do
+    echo 0 > "$tmp/auto-state"
+    mv() { kill -s "$signal" "$BASHPID"; }
+    if apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/interrupt-$signal"; then fail "ignored $signal"; fi
+    unset -f mv
+    [[ $(cat "$tmp/auto-state") == 0 ]] || fail "no rollback on $signal"
+    [[ $(cat "$tmp/conf/auto.conf") == 'previous config' ]] || fail "config changed on $signal"
+    ! compgen -G "$tmp/conf/.debian-bbr.*" >/dev/null || fail 'orphaned TCP staging file'
+done
+printf '%s\n' '# existing comment' 'net.ipv4.tcp_sack = 1' '-net/ipv4/tcp_moderate_rcvbuf = 0' > "$tmp/conf/auto.conf"
+chmod 600 "$tmp/conf/auto.conf"
+apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/preserve"
+grep -Fxq '# existing comment' "$tmp/conf/auto.conf"
+grep -Fxq 'net.ipv4.tcp_sack = 1' "$tmp/conf/auto.conf"
+[[ $(grep -c tcp_moderate_rcvbuf "$tmp/conf/auto.conf") == 1 ]]
+[[ $(stat -c %a "$tmp/conf/auto.conf") == 600 ]]
+previous_files=("$tmp"/preserve/*/previous.conf)
+[[ -f ${previous_files[0]} ]]
+# Recheck under lock and skip concurrent changes.
+: > "$tmp/auto-writes"
+apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/concurrent"
+[[ ! -s $tmp/auto-writes && ! -d $tmp/concurrent ]]
+
+# No system writes, package installs or remote queries just to display the menu.
+apt-get() { fail 'unexpected APT call'; }
+ensure_tools() { fail 'unexpected dependency check'; }
+read_tcp_auto() { tcp_auto=$(sysctl -n "$auto_key") || tcp_auto=''; }
+with_sysctl_lock() { "$@"; }
 # The menu action must not read stdin or require user-supplied measurements.
 detect_network() { fail 'menu option 2 triggered network diagnostics'; }
 apply_auto_tcp_plan() { printf '%s\n' "$1" >> "$tmp/menu-applies"; }
@@ -273,6 +327,42 @@ AUTO_MODE=unreadable
 tcp_tune < /dev/null
 [[ ! -s "$tmp/menu-applies" ]] || fail 'unreadable value not skipped by menu'
 
+AUTO_MODE=ok
+echo unexpected > "$tmp/auto-state"
+tcp_tune < /dev/null
+[[ ! -s "$tmp/menu-applies" ]] || fail 'unexpected TCP value was changed'
+
+mkdir -p "$tmp/proc/net/ipv4" "$tmp/proc/net/core"
+echo bbr > "$tmp/proc/net/ipv4/tcp_congestion_control"
+echo fq_codel > "$tmp/proc/net/core/default_qdisc"
+echo 1 > "$tmp/proc/net/ipv4/tcp_moderate_rcvbuf"
+printf '%s\n' "$cc_key = cubic" "-net/ipv4/tcp_congestion_control = bbr" "$qdisc_key = fq" > "$tmp/conf/99-bbr.conf"
+printf '%s\n' "$auto_key = 0" > "$tmp/conf/99-tcp-auto.conf"
+UI_COLUMNS=80
+show_status "$tmp/conf" "$tmp/proc" > "$tmp/status"
+grep -q 'BBR 已启用' "$tmp/status"
+[[ $(grep -c 不一致 "$tmp/status") == 2 ]] || fail 'saved/current comparison'
+mv "$tmp/proc/net/core/default_qdisc" "$tmp/queue"
+show_status "$tmp/conf" "$tmp/proc" > "$tmp/status"
+grep -q '默认队列.*未知' "$tmp/status"
+[[ $(grep -c 不一致 "$tmp/status") == 1 ]] || fail 'unknown queue marked inconsistent'
+COLUMNS=80 NO_COLOR=1 ui_init
+render_menu > "$tmp/wide"
+[[ $(wc -l < "$tmp/wide") -le 16 ]] || fail 'menu too tall'
+grep -q '启用 BBR.*更新系统内核' "$tmp/wide"
+if grep -q $'\033' "$tmp/wide"; then fail 'unexpected color'; fi
+COLUMNS=38 ui_init
+render_menu > "$tmp/narrow"
+if grep -q '启用 BBR.*更新系统内核' "$tmp/narrow"; then fail 'narrow menu failed'; fi
+grep -q '清理旧内核' "$tmp/narrow"
+echo 1 > "$tmp/auto-state"
+show_menu > "$tmp/auto-menu" <<'EOF'
+2
+0
+EOF
+grep -q '已开启，无需调整' "$tmp/auto-menu"
+grep -q '已退出' "$tmp/auto-menu"
+echo 'PASS: signal rollback, saved values, narrow and wide layouts, zero-input TCP'
 # Ordinary redraws reuse status; explicit refresh fetches a new snapshot.
 show_status() { printf "status\n" >> "$tmp/status-calls"; }
 detect_network() { printf "diagnostics\n" >> "$tmp/diagnostic-calls"; }
