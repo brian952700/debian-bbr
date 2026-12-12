@@ -3,14 +3,31 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck -x --severity=warning bbr.sh tests/smoke.sh
   check:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         debian: ['12', '13']
     steps:
       - uses: actions/checkout@v4
-      - name: Bash syntax and safe smoke tests on Debian
+      - name: Syntax, rollback, network diagnostics and offline menu
         run: |
-          docker run --rm -v "$PWD:/src:ro" -w /src debian:${{ matrix.debian }} \
-            bash -c 'bash -n bbr.sh && bash -n tests/smoke.sh && bash tests/smoke.sh && TERM=xterm BBR_COLOR=always bash -c "source ./bbr.sh; check_system; banner; show_menu <<< 0"'
+          docker run --rm -i --network none -v "$PWD:/src:ro" -w /src debian:${{ matrix.debian }} \
+            bash -e -o pipefail <<'TEST'
+          bash -n bbr.sh
+          bash -n tests/smoke.sh
+          bash tests/smoke.sh
+          install -m 755 bbr.sh /usr/local/bin/bbr
+          cd /tmp
+          TERM=xterm timeout 10s script -qec 'bbr' /dev/null <<< 0 | tee /tmp/menu
+          grep -q 'Debian BBR' /tmp/menu
+          grep -q '已退出' /tmp/menu
+          test "$(grep -c 'Debian BBR' /tmp/menu)" -eq 1
+          TEST
