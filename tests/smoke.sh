@@ -263,7 +263,7 @@ sysctl() {
 echo 0 > "$tmp/auto-state"
 plan='net.ipv4.tcp_moderate_rcvbuf = 1'
 mkdir -p "$tmp/conf"
-apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/backups" < /dev/null
+configure_settings auto "$tmp/conf/auto.conf" "$tmp/backups" "$auto_key" < /dev/null
 [[ $(cat "$tmp/auto-state") == 1 ]] || fail 'auto tuning not enabled'
 grep -Fx "$plan" "$tmp/conf/auto.conf" || fail 'not persisted'
 grep -Fx 'net.ipv4.tcp_moderate_rcvbuf = 0' "$tmp"/backups/*/runtime-before.conf || fail 'missing runtime backup'
@@ -273,14 +273,14 @@ markers=("$tmp"/backups/*/no-previous-config)
 echo 'previous config' > "$tmp/conf/auto.conf"
 echo 0 > "$tmp/auto-state"
 AUTO_MODE=deny
-if apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/denied" < /dev/null; then fail 'denied write reported success'; fi
+if configure_settings auto "$tmp/conf/auto.conf" "$tmp/denied" "$auto_key" < /dev/null; then fail 'denied write reported success'; fi
 [[ $(cat "$tmp/conf/auto.conf") == 'previous config' ]] || fail 'denied write changed persistence'
 AUTO_MODE=no_effect
-if apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/no-effect" < /dev/null; then fail 'unverified write persisted'; fi
+if configure_settings auto "$tmp/conf/auto.conf" "$tmp/no-effect" "$auto_key" < /dev/null; then fail 'unverified write persisted'; fi
 [[ $(cat "$tmp/conf/auto.conf") == 'previous config' ]] || fail 'no-effect write changed persistence'
 AUTO_MODE=ok
 mv() { return 1; }
-if apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/save-failure" < /dev/null; then fail 'save failure hidden'; fi
+if configure_settings auto "$tmp/conf/auto.conf" "$tmp/save-failure" "$auto_key" < /dev/null; then fail 'save failure hidden'; fi
 [[ $(cat "$tmp/auto-state") == 0 ]] || fail 'save failure did not restore runtime'
 [[ $(cat "$tmp/conf/auto.conf") == 'previous config' ]] || fail 'save failure changed persistence'
 unset -f mv
@@ -288,7 +288,7 @@ unset -f mv
 for signal in HUP TERM INT; do
     echo 0 > "$tmp/auto-state"
     mv() { kill -s "$signal" "$BASHPID"; }
-    if apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/interrupt-$signal"; then fail "ignored $signal"; fi
+    if configure_settings auto "$tmp/conf/auto.conf" "$tmp/interrupt-$signal" "$auto_key"; then fail "ignored $signal"; fi
     unset -f mv
     [[ $(cat "$tmp/auto-state") == 0 ]] || fail "no rollback on $signal"
     [[ $(cat "$tmp/conf/auto.conf") == 'previous config' ]] || fail "config changed on $signal"
@@ -296,7 +296,7 @@ for signal in HUP TERM INT; do
 done
 printf '%s\n' '# existing comment' 'net.ipv4.tcp_sack = 1' '-net/ipv4/tcp_moderate_rcvbuf = 0' > "$tmp/conf/auto.conf"
 chmod 600 "$tmp/conf/auto.conf"
-apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/preserve"
+configure_settings auto "$tmp/conf/auto.conf" "$tmp/preserve" "$auto_key"
 grep -Fxq '# existing comment' "$tmp/conf/auto.conf"
 grep -Fxq 'net.ipv4.tcp_sack = 1' "$tmp/conf/auto.conf"
 [[ $(grep -c tcp_moderate_rcvbuf "$tmp/conf/auto.conf") == 1 ]]
@@ -305,30 +305,191 @@ previous_files=("$tmp"/preserve/*/previous.conf)
 [[ -f ${previous_files[0]} ]]
 # Recheck under lock and skip concurrent changes.
 : > "$tmp/auto-writes"
-apply_auto_tcp_plan "$plan" "$tmp/conf/auto.conf" "$tmp/concurrent"
+configure_settings auto "$tmp/conf/auto.conf" "$tmp/concurrent" "$auto_key"
 [[ ! -s $tmp/auto-writes && ! -d $tmp/concurrent ]]
 
 # A signal immediately after rename must keep disk and runtime in sync.
 echo 0 > "$tmp/auto-state"
 mv() { command mv "$@" || return 1; kill -HUP "$BASHPID"; }
-if apply_auto_tcp_plan "$plan" "$tmp/conf/committed.conf" "$tmp/post-commit"; then fail 'HUP did not interrupt'; fi
+if configure_settings auto "$tmp/conf/committed.conf" "$tmp/post-commit" "$auto_key"; then fail 'HUP did not interrupt'; fi
 unset -f mv
 grep -Fxq "$plan" "$tmp/conf/committed.conf" || fail 'new config missing'
 [[ $(cat "$tmp/auto-state") == 1 ]] || fail 'post-commit signal rolled back a saved value'
 
+# The same inbound sockets must be observed across all four rounds.
+(
+    sample_pause() { :; }
+    socket_rows() {
+        local id tb=4194304 owner=xray cc=bbr extra='' pmtu=1500 delta
+        if [[ $1 == -HOnltp ]]; then
+            [[ $scenario != unknown ]] || return 1
+            echo 'LISTEN 0 4096 *:443 *:* users:(("xray",pid=123,fd=9))'
+            return 0
+        fi
+        [[ $2 == state && $3 == established ]] || return 1
+        delta=$round
+        if (( round==1 )); then tb=2097152; fi
+        case $scenario in
+            fixed) tb=4194304 ;;
+            owner) owner=sing-box; extra='app_limited' ;;
+            pid) owner=nginx ;;
+            cubic) cc=cubic ;;
+            retrans) extra="retrans:0/$round" ;;
+            rwnd) extra="rwnd_limited:${round}0ms" ;;
+            app) extra='app_limited' ;;
+            mtu) if (( round>=3 )); then pmtu=1400; fi ;;
+            reset) if (( round==3 )); then delta=1; fi ;;
+            missing) extra=''; pmtu=0 ;;
+        esac
+        for id in ab1 ab2; do
+            if [[ $scenario == churn ]]; then id+=$round; fi
+            printf '0 0 [2001:db8::1]:443 [2001:db8::2]:50000 users:(("%s",pid=123,fd=10)) ino:1 sk:%s skmem:(r0,rb1,t0,tb%s,f0,w3800000,o0,bl0,d0) %s sack wscale:7,7 pmtu:%s rtt:100/2 bytes_acked:%s data_segs_out:%s busy:%sms sndbuf_limited:%sms(50.0%%) %s\n' \
+                "$owner" "$id" "$tb" "$cc" "$pmtu" "$((delta*500000))" "$((delta*400))" "$((delta*800))" "$((delta*400))" "$extra"
+        done
+        echo "ESTAB 0 0 192.0.2.1:50123 198.51.100.1:443 users:((\"xray\",pid=123,fd=88)) sk:ff0 cubic bytes_acked:$round"
+        echo "0 0 192.0.2.1:443 198.51.100.1:50001 users:((\"xray\",pid=456,fd=44)) sk:ff1 cubic bytes_acked:$round"
+        echo "0 0 127.0.0.1:443 127.0.0.1:456 sk:ff2 cubic bytes_acked:$round"
+        echo "0 0 [::1]:443 [::1]:456 sk:ff3 cubic bytes_acked:$round"
+        echo "0 0 192.0.2.1:2233 198.51.100.1:50002 users:((\"sshd\",pid=1,fd=2)) sk:ff4 cubic bytes_acked:$round"
+        if [[ $scenario == timeout ]]; then return 124; fi
+    }
+    scenario=ok
+    snapshot=$(collect_flows)
+    if [[ $snapshot == *'2001:'* || $snapshot == *'users:'* || $snapshot == *'192.0.'* ]]; then fail 'leaked addresses or processes'; fi
+    report=$(summarize_flows 4194304 <<< "$snapshot")
+    [[ $report == '4 2 2 2 0 2 2 100.0 4800 2400 0 0 2400 0 0 2 0' ]] || fail "unexpected TCP summary $report"
+    for scenario in fixed owner pid cubic retrans rwnd app reset missing churn unknown; do
+        report=$(collect_flows | summarize_flows 4194304)
+        [[ $report == *' 0 0' ]] || fail "$scenario produced false growth evidence: $report"
+    done
+    scenario=mtu
+    report=$(collect_flows | summarize_flows 4194304)
+    [[ $report == *' 2 2 0' ]] || fail 'PMTU decline not detected'
+    scenario=timeout
+    if collect_flows | summarize_flows 4194304; then fail 'incomplete report accepted'; fi
+    awk 'BEGIN {for(i=1;i<=513;i++) print "0 0 192.0.2.1:443 198.51.100.1:80 sk:" i}' > "$tmp/oversize"
+    snapshot_rows flow < "$tmp/oversize" > "$tmp/capped"
+    [[ $(wc -l < "$tmp/capped") == 513 && $(tail -1 "$tmp/capped") == CUT ]] || fail 'missing cutoff'
+
+    # Exercise the actual decision without touching /run, sysctl, or the network.
+    flock() { :; }
+    with_sysctl_lock() { printf '%s\n' "$1" >> "$tmp/decisions"; }
+    tcp_value() {
+        case $1 in
+            "$auto_key") echo 1 ;;
+            "$scale_key"|"$sack_key") echo "$switches" ;;
+            "$send_key") echo '4096 16384 4194304' ;;
+            *) return 1 ;;
+        esac
+    }
+    tcp_health() { echo '0 0 0 10 100 65536 90000'; }
+    switches=1
+    scenario=ok
+    tcp_tune < /dev/null
+    [[ $(cat "$tmp/decisions") == try_send_limit ]] || fail 'valid candidate was missed'
+    : > "$tmp/decisions"
+    for scenario in timeout unknown mtu retrans rwnd reset churn app; do
+        tcp_tune < /dev/null > "$tmp/out"
+        [[ ! -s $tmp/decisions ]] || fail "unsafe write for $scenario"
+    done
+    switches=0
+    scenario=ok
+    tcp_tune < /dev/null > "$tmp/out"
+    [[ ! -s $tmp/decisions ]] || fail 'negotiated connection contradicts switches'
+    collect_flows() { printf 'ok\n'; }
+    summarize_flows() { cat >/dev/null; echo '2 2 2 2 0 0 0 100.0 0 0 0 0 0 0 0 0 0'; }
+    tcp_tune < /dev/null > "$tmp/out"
+    [[ $(cat "$tmp/decisions") == apply_auto_tcp_plan ]] || fail 'disabled TCP switches not identified'
+    : > "$tmp/decisions"
+    summarize_flows() { cat >/dev/null; echo '512 512 512 512 0 0 0 100.0 0 0 0 0 0 0 0 0 1'; }
+    tcp_tune < /dev/null > "$tmp/out"
+    [[ ! -s $tmp/decisions ]] || fail 'truncated sample triggered writes'
+)
+
+(
+    base=$tmp/health
+    mkdir -p "$base/net" "$base/sys/net/ipv4" "$base/etc/sysctl.d"
+    printf 'TcpExt: TCPMTUPFail Other TCPMTUPSuccess TCPMemoryPressures\nTcpExt: 2 55 3 1\n' > "$base/net/netstat"
+    echo 'TCP: inuse 4 orphan 0 tw 22 alloc 10 mem 100' > "$base/net/sockstat"
+    echo '65536 90000 100000' > "$base/sys/net/ipv4/tcp_mem"
+    health=$(tcp_health "$base")
+    [[ $health == '1 2 3 10 100 65536 90000' ]] || fail "tcp_health $health"
+    [[ $(send_budget "$health" "$health" 4096 3000 4096 4194304) == 5242880 ]] || fail 'budget calculation'
+    for sample in '2 2 3 10 100' '1 3 3 10 100' '1 2 3 10 65535' '1 2 3 4096 100' '1 2 3 10 -1'; do
+        if send_budget "$health" "$sample 65536 90000" 4096 3000 4096 4194304; then fail "unsafe budget $sample"; fi
+    done
+    if send_budget "$health" "$health" 4096 300 4096 4194304; then fail 'low memory'; fi
+    if send_budget "$health" "$health" 4096 3000 4096 16777216; then fail '16 MiB cap'; fi
+    echo 'net.ipv4.conf.*.rp_filter = 2' > "$base/etc/sysctl.conf"
+    setting_unmanaged "$send_key" "$base" || fail 'unrelated wildcard'
+    echo '-net/ipv4/tcp_wmem = 1 2 3' > "$base/etc/sysctl.d/custom.conf"
+    if setting_unmanaged "$send_key" "$base"; then fail 'overrode custom setting'; fi
+    echo 'net.ipv4.tcp_* = 0' > "$base/etc/sysctl.d/custom.conf"
+    if setting_unmanaged "$sack_key" "$base"; then fail 'overrode wildcard'; fi
+    rm "$base/etc/sysctl.d/custom.conf"
+    sysctl() {
+        local key=${2%%=*} value=${2#*=}
+        if [[ $1 == -n ]]; then
+            cat "$base/$key"
+        elif [[ $1 == -w ]]; then
+            if [[ $key == "$sack_key" && $fault == deny ]]; then return 1; fi
+            if [[ $fault == mismatch && $value == *5242880 ]]; then value='4096 16384 4194305'; fi
+            printf '%s\n' "$value" > "$base/$key"
+        else
+            return 1
+        fi
+    }
+    setting_unmanaged() { return 0; }
+    for key in "$auto_key" "$sack_key" "$scale_key"; do echo 0 > "$base/$key"; done
+    fault=deny
+    if apply_auto_tcp_plan "$base/config" "$base/backup" "$auto_key" "$scale_key" "$sack_key"; then fail 'partial write'; fi
+    [[ ! -e $base/config && $(cat "$base/$auto_key" "$base/$scale_key") == $'0\n0' ]] || fail 'incomplete rollback'
+    fault=ok
+    apply_auto_tcp_plan "$base/config" "$base/backup" "$auto_key" "$scale_key" "$sack_key"
+    [[ $(grep -c ' = 1$' "$base/config") == 3 ]] || fail 'multiple settings not persisted'
+    effective_memory() { echo '4096 3000'; }
+    tcp_health() { echo '1 2 3 10 100 65536 90000'; }
+    tcp_value() { echo 1; }
+    initial='4096 16384 4194304'
+    echo "$initial" > "$base/$send_key"
+    fault=mismatch
+    if try_send_limit "$initial" "$health" "$base/marker"; then fail 'unverified write'; fi
+    [[ ! -e $base/marker && $(cat "$base/$send_key") == "$initial" ]] || fail 'wmem rollback'
+    fault=ok
+    try_send_limit "$initial" "$health" "$base/marker"
+    [[ $(cat "$base/$send_key") == '4096 16384 5242880' ]] || fail 'wmem maximum'
+    [[ $(cat "$base/marker") == "$send_key = $initial" ]] || fail 'wmem backup'
+    try_send_limit '4096 16384 5242880' "$health" "$base/marker"
+    [[ $(cat "$base/$send_key") == '4096 16384 5242880' ]] || fail 'wmem repeated'
+)
+echo 'PASS: TCP sampling, direction, limits, diagnostics, budget and rollback'
+
 # No system writes, package installs or remote queries just to display the menu.
 apt-get() { fail 'unexpected APT call'; }
 ensure_tools() { fail 'unexpected dependency check'; }
-read_tcp_auto() { tcp_auto=$(sysctl -n "$auto_key") || tcp_auto=''; }
+tcp_value() {
+    case "$1" in
+        "$auto_key") sysctl -n "$auto_key" ;;
+        "$scale_key"|"$sack_key") echo 1 ;;
+        *) return 1 ;;
+    esac
+}
+collect_flows() { return 1; }
+tcp_health() { return 1; }
+flock() { :; }
 with_sysctl_lock() { "$@"; }
 # The menu action must not read stdin or require user-supplied measurements.
 detect_network() { fail 'menu option 2 triggered network diagnostics'; }
-apply_auto_tcp_plan() { printf '%s\n' "$1" >> "$tmp/menu-applies"; }
+apply_auto_tcp_plan() { printf '%s = 1\n' "$3" >> "$tmp/menu-applies"; }
 echo 0 > "$tmp/auto-state"
 tcp_tune < /dev/null
 [[ $(cat "$tmp/menu-applies") == "$plan" ]] || fail 'noninteractive menu did not apply'
 : > "$tmp/menu-applies"
 echo 1 > "$tmp/auto-state"
+if (( EUID==0 )); then
+    main --auto < /dev/null > "$tmp/unattended"
+    grep -q '未修改配置' "$tmp/unattended" || fail 'noninteractive command'
+fi
 tcp_tune < /dev/null
 [[ ! -s "$tmp/menu-applies" ]] || fail 'enabled value not skipped by menu'
 AUTO_MODE=unreadable
@@ -371,7 +532,23 @@ show_menu > "$tmp/auto-menu" <<'EOF'
 2
 0
 EOF
-grep -q '已开启，无需调整。$' "$tmp/auto-menu"
+grep -q '未修改配置 "$tmp/auto-menu"
+grep -q '已退出' "$tmp/auto-menu"
+echo 'PASS: signal rollback, saved values, narrow and wide layouts, zero-input TCP'
+# Ordinary redraws reuse status; explicit refresh fetches a new snapshot.
+show_status() { printf "status\n" >> "$tmp/status-calls"; }
+detect_network() { printf "diagnostics\n" >> "$tmp/diagnostic-calls"; }
+show_menu > "$tmp/menu-output" <<'EOF'
+invalid
+5
+
+0
+EOF
+[[ $(wc -l < "$tmp/status-calls") == 2 ]] || fail 'menu did not reuse cached status or refresh exactly once'
+[[ $(wc -l < "$tmp/diagnostic-calls") == 1 ]] || fail 'explicit diagnostics did not run once'
+grep -Fq "已退出" "$tmp/menu-output" || fail 'menu refresh did not return to the input prompt'
+echo 'PASS: OS, BBR and TCP rollback, kernel safety, RTT diagnostics and menu refresh'
+ "$tmp/auto-menu"
 grep -q '已退出' "$tmp/auto-menu"
 echo 'PASS: signal rollback, saved values, narrow and wide layouts, zero-input TCP'
 # Ordinary redraws reuse status; explicit refresh fetches a new snapshot.
