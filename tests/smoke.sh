@@ -532,23 +532,7 @@ show_menu > "$tmp/auto-menu" <<'EOF'
 2
 0
 EOF
-grep -q '未修改配置 "$tmp/auto-menu"
-grep -q '已退出' "$tmp/auto-menu"
-echo 'PASS: signal rollback, saved values, narrow and wide layouts, zero-input TCP'
-# Ordinary redraws reuse status; explicit refresh fetches a new snapshot.
-show_status() { printf "status\n" >> "$tmp/status-calls"; }
-detect_network() { printf "diagnostics\n" >> "$tmp/diagnostic-calls"; }
-show_menu > "$tmp/menu-output" <<'EOF'
-invalid
-5
-
-0
-EOF
-[[ $(wc -l < "$tmp/status-calls") == 2 ]] || fail 'menu did not reuse cached status or refresh exactly once'
-[[ $(wc -l < "$tmp/diagnostic-calls") == 1 ]] || fail 'explicit diagnostics did not run once'
-grep -Fq "已退出" "$tmp/menu-output" || fail 'menu refresh did not return to the input prompt'
-echo 'PASS: OS, BBR and TCP rollback, kernel safety, RTT diagnostics and menu refresh'
- "$tmp/auto-menu"
+grep -q '未修改配置$' "$tmp/auto-menu"
 grep -q '已退出' "$tmp/auto-menu"
 echo 'PASS: signal rollback, saved values, narrow and wide layouts, zero-input TCP'
 # Ordinary redraws reuse status; explicit refresh fetches a new snapshot.
