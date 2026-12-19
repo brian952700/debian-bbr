@@ -261,11 +261,11 @@ sysctl() {
     fi
 }
 echo 0 > "$tmp/auto-state"
-plan='net.ipv4.tcp_moderate_rcvbuf = 1'
+expected_rule='net.ipv4.tcp_moderate_rcvbuf = 1'
 mkdir -p "$tmp/conf"
 configure_settings auto "$tmp/conf/auto.conf" "$tmp/backups" "$auto_key" < /dev/null
 [[ $(cat "$tmp/auto-state") == 1 ]] || fail 'auto tuning not enabled'
-grep -Fx "$plan" "$tmp/conf/auto.conf" || fail 'not persisted'
+grep -Fx "$expected_rule" "$tmp/conf/auto.conf" || fail 'not persisted'
 grep -Fx 'net.ipv4.tcp_moderate_rcvbuf = 0' "$tmp"/backups/*/runtime-before.conf || fail 'missing runtime backup'
 markers=("$tmp"/backups/*/no-previous-config)
 [[ -f "${markers[0]}" ]] || fail 'missing absence marker'
@@ -313,7 +313,7 @@ echo 0 > "$tmp/auto-state"
 mv() { command mv "$@" || return 1; kill -HUP "$BASHPID"; }
 if configure_settings auto "$tmp/conf/committed.conf" "$tmp/post-commit" "$auto_key"; then fail 'HUP did not interrupt'; fi
 unset -f mv
-grep -Fxq "$plan" "$tmp/conf/committed.conf" || fail 'new config missing'
+grep -Fxq "$expected_rule" "$tmp/conf/committed.conf" || fail 'new config missing'
 [[ $(cat "$tmp/auto-state") == 1 ]] || fail 'post-commit signal rolled back a saved value'
 
 # The same inbound sockets must be observed across all four rounds.
@@ -342,7 +342,7 @@ grep -Fxq "$plan" "$tmp/conf/committed.conf" || fail 'new config missing'
             missing) extra=''; pmtu=0 ;;
         esac
         for id in ab1 ab2; do
-            if [[ $scenario == churn ]]; then id+=$round; fi
+            if [[ $scenario == churn ]]; then id="${id}${round}"; fi
             printf '0 0 [2001:db8::1]:443 [2001:db8::2]:50000 users:(("%s",pid=123,fd=10)) ino:1 sk:%s skmem:(r0,rb1,t0,tb%s,f0,w3800000,o0,bl0,d0) %s sack wscale:7,7 pmtu:%s rtt:100/2 bytes_acked:%s data_segs_out:%s busy:%sms sndbuf_limited:%sms(50.0%%) %s\n' \
                 "$owner" "$id" "$tb" "$cc" "$pmtu" "$((delta*500000))" "$((delta*400))" "$((delta*800))" "$((delta*400))" "$extra"
         done
@@ -357,14 +357,14 @@ grep -Fxq "$plan" "$tmp/conf/committed.conf" || fail 'new config missing'
     snapshot=$(collect_flows)
     if [[ $snapshot == *'2001:'* || $snapshot == *'users:'* || $snapshot == *'192.0.'* ]]; then fail 'leaked addresses or processes'; fi
     report=$(summarize_flows 4194304 <<< "$snapshot")
-    [[ $report == '4 2 2 2 0 2 2 100.0 4800 2400 0 0 2400 0 0 2 0' ]] || fail "unexpected TCP summary $report"
+    [[ $report == '4 2 2 2 0 2 2 100.0 4800 2400 0 0 2400 0 0 2 0 0' ]] || fail "unexpected TCP summary $report"
     for scenario in fixed owner pid cubic retrans rwnd app reset missing churn unknown; do
         report=$(collect_flows | summarize_flows 4194304)
-        [[ $report == *' 0 0' ]] || fail "$scenario produced false growth evidence: $report"
+        [[ $report == *' 0 0 '? ]] || fail "$scenario produced false growth evidence: $report"
     done
     scenario=mtu
     report=$(collect_flows | summarize_flows 4194304)
-    [[ $report == *' 2 2 0' ]] || fail 'PMTU decline not detected'
+    [[ $report == *' 2 2 0 0' ]] || fail 'PMTU decline not detected'
     scenario=timeout
     if collect_flows | summarize_flows 4194304; then fail 'incomplete report accepted'; fi
     awk 'BEGIN {for(i=1;i<=513;i++) print "0 0 192.0.2.1:443 198.51.100.1:80 sk:" i}' > "$tmp/oversize"
@@ -388,7 +388,7 @@ grep -Fxq "$plan" "$tmp/conf/committed.conf" || fail 'new config missing'
     tcp_tune < /dev/null
     [[ $(cat "$tmp/decisions") == try_send_limit ]] || fail 'valid candidate was missed'
     : > "$tmp/decisions"
-    for scenario in timeout unknown mtu retrans rwnd reset churn app; do
+    for scenario in timeout unknown missing mtu retrans rwnd reset churn app; do
         tcp_tune < /dev/null > "$tmp/out"
         [[ ! -s $tmp/decisions ]] || fail "unsafe write for $scenario"
     done
@@ -396,12 +396,18 @@ grep -Fxq "$plan" "$tmp/conf/committed.conf" || fail 'new config missing'
     scenario=ok
     tcp_tune < /dev/null > "$tmp/out"
     [[ ! -s $tmp/decisions ]] || fail 'negotiated connection contradicts switches'
+    scenario=missing
+    collect_flows | summarize_flows 4194304 > "$tmp/noinfo"
+    grep -q ' 1$' "$tmp/noinfo" || fail 'incomplete TCP_INFO accepted'
     collect_flows() { printf 'ok\n'; }
-    summarize_flows() { cat >/dev/null; echo '2 2 2 2 0 0 0 100.0 0 0 0 0 0 0 0 0 0'; }
+    summarize_flows() { cat >/dev/null; echo '2 2 2 2 0 0 0 100.0 0 0 0 0 0 0 0 0 0 0'; }
     tcp_tune < /dev/null > "$tmp/out"
     [[ $(cat "$tmp/decisions") == apply_auto_tcp_plan ]] || fail 'disabled TCP switches not identified'
     : > "$tmp/decisions"
-    summarize_flows() { cat >/dev/null; echo '512 512 512 512 0 0 0 100.0 0 0 0 0 0 0 0 0 1'; }
+    summarize_flows() { cat >/dev/null; echo '2 2 2 2 0 0 0 100.0 0 0 0 0 0 0 0 0 0 1'; }
+    tcp_tune < /dev/null > "$tmp/out"
+    [[ ! -s $tmp/decisions ]] || fail 'uncertain sample triggered writes'
+    summarize_flows() { cat >/dev/null; echo '512 512 512 512 0 0 0 100.0 0 0 0 0 0 0 0 0 1 0'; }
     tcp_tune < /dev/null > "$tmp/out"
     [[ ! -s $tmp/decisions ]] || fail 'truncated sample triggered writes'
 )
@@ -483,7 +489,7 @@ detect_network() { fail 'menu option 2 triggered network diagnostics'; }
 apply_auto_tcp_plan() { printf '%s = 1\n' "$3" >> "$tmp/menu-applies"; }
 echo 0 > "$tmp/auto-state"
 tcp_tune < /dev/null
-[[ $(cat "$tmp/menu-applies") == "$plan" ]] || fail 'noninteractive menu did not apply'
+[[ $(cat "$tmp/menu-applies") == "$expected_rule" ]] || fail 'noninteractive menu did not apply'
 : > "$tmp/menu-applies"
 echo 1 > "$tmp/auto-state"
 if (( EUID==0 )); then
