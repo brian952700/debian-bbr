@@ -356,13 +356,16 @@ grep -q '默认队列.*未知' "$tmp/status"
 [[ $(grep -c 不一致 "$tmp/status") == 1 ]] || fail 'unknown queue marked inconsistent'
 COLUMNS=80 NO_COLOR=1 ui_init
 render_menu > "$tmp/wide"
-[[ $(wc -l < "$tmp/wide") -le 16 ]] || fail 'menu too tall'
-grep -q '启用 BBR.*更新系统内核' "$tmp/wide"
+[[ $(wc -l < "$tmp/wide") -le 23 ]] || fail 'menu too tall'
+grep -q '网络配置' "$tmp/wide"
+grep -q '内核维护' "$tmp/wide"
+[[ $(grep -cE '^ +[0-5] +[^ ]' "$tmp/wide") == 6 ]] || fail 'expected one action per line'
 if grep -q $'\033' "$tmp/wide"; then fail 'unexpected color'; fi
 COLUMNS=38 ui_init
 render_menu > "$tmp/narrow"
 if grep -q '启用 BBR.*更新系统内核' "$tmp/narrow"; then fail 'narrow menu failed'; fi
 grep -q '清理旧内核' "$tmp/narrow"
+[[ $(grep -cE '^ +[0-5] +[^ ]' "$tmp/narrow") == 6 ]] || fail 'narrow layout lost an action'
 echo 1 > "$tmp/auto-state"
 show_menu > "$tmp/auto-menu" <<'EOF'
 2
