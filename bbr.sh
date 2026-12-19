@@ -571,6 +571,8 @@ summarize_flows() {
                 if (p[2]==$2 && p[3]==$3 && sent>=0 && received>=0 && sent+received>0 &&
                     busy>=0 && snd>=0 && rwnd>=0 && retry>=0 && seg>=0) {
                     g=$2
+                    if ($3=="?" || !$16 || !p[16] || !$17 || !p[17] ||
+                        $14!=p[14] || $15!=p[15]) uncertain[g]=1
                     if (!active[id]++) {
                         n[g]++
                         if ($3=="bbr") bbr[g]++
@@ -599,9 +601,9 @@ summarize_flows() {
             if (roundno!=4) exit 1
             g=(n[1]>0)
             for (id in hits) if (hits[id]==3) strong++
-            printf "%d %d %d %d %d %d %d %.1f %d %d %d %d %d %d %d %d %d\n",
+            printf "%d %d %d %d %d %d %d %.1f %d %d %d %d %d %d %d %d %d %d\n",
                 n[0]+n[1],n[1],n[g],bbr[g],cubic[g],ws[g],sack[g],(nr[g]?rtt[g]/nr[g]:0),
-                tm[g],st[g],rt[g],re[g],segments[g],app[g],drops[g],strong,limited
+                tm[g],st[g],rt[g],re[g],segments[g],app[g],drops[g],strong,limited,uncertain[g]
         }'
 }
 
@@ -771,7 +773,7 @@ apply_auto_tcp_plan() {
 tcp_tune() {
     local tcp_auto scale sack mtu send receive core_send core_receive cap result initial final actual
     local total free pressure failed passed pages low high old_pressure old_fail old_pass
-    local all=0 proxy=0 count=0 bbr cubic ws=0 negotiated=0 rtt busy snd rwnd retry seg app drops strong=0 cut=0
+    local all=0 proxy=0 count=0 bbr cubic ws=0 negotiated=0 rtt busy snd rwnd retry seg app drops strong=0 cut=0 uncertain=1
     local scope='全机' summary='无有效样本' reason='未发现持续触顶' changes='' key
     local -a plan=()
 
@@ -801,7 +803,7 @@ tcp_tune() {
     if command -v ss &>/dev/null && command -v timeout &>/dev/null; then
         info '正在采样现有 TCP 连接，约 3 秒…'
         if result=$(set -o pipefail; collect_flows | summarize_flows "$cap"); then
-            read -r all proxy count bbr cubic ws negotiated rtt busy snd rwnd retry seg app drops strong cut <<< "$result"
+            read -r all proxy count bbr cubic ws negotiated rtt busy snd rwnd retry seg app drops strong cut uncertain <<< "$result"
         fi
     else
         skip '缺少 ss 或 timeout，略过连接分析。'
@@ -844,6 +846,7 @@ tcp_tune() {
             ui_kv '重传增量' '未知'
         fi
         if (( drops>0 )); then warn "观察到 $drops 次路径 MTU 降低。"; fi
+        if (( uncertain )); then ui_detail 'TCP 连接信息不完整或不一致，仅作诊断。'; fi
         if (( cut )); then ui_detail '单轮已达 512 条上限，仅作诊断。'; fi
     else
         skip '没有可比的活跃连接或采样不完整。'
@@ -851,16 +854,19 @@ tcp_tune() {
 
     # 接收自动调节可直接确认。另两项需明确的代理样本，且未发现相反的协商结果。
     if [[ $tcp_auto == 0 ]]; then plan+=("$auto_key"); fi
-    if (( proxy>0 && !cut )); then
+    if (( proxy>0 && !cut && !uncertain )); then
         if [[ $scale == 0 && $ws == 0 ]]; then plan+=("$scale_key"); fi
         if [[ $sack == 0 && $negotiated == 0 ]]; then plan+=("$sack_key"); fi
     fi
-    if (( proxy==0 || cut )); then
+    if (( proxy==0 || cut || uncertain )); then
         reason='入站样本不足'
     elif (( busy==0 )) || [[ -z $cap ]]; then
         reason='发送数据不足'
     elif (( retry || rwnd || app || drops )); then
         reason='存在其他受限迹象'
+    elif [[ -z $initial || -z $final ]] || (( old_pressure<0 || pressure!=old_pressure ||
+        pages<0 || pages>=low || high<=low || old_fail<0 || failed!=old_fail || old_pass<0 || passed<old_pass )); then
+        reason='内存压力或 MTU 状态未通过检查'
     elif (( strong>=2 )) && [[ $tcp_auto == 1 && $scale == 1 && $sack == 1 && $cap =~ ^[1-9][0-9]*$ ]]; then
         reason=''
     fi
