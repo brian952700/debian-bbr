@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 export PATH
-sh_ver="3.5.0"
+sh_ver="3.5.1"
 
 # 只在启动和终端尺寸变化后读取宽度。
 ui_size() {
@@ -730,7 +730,7 @@ show_status() {
     if [[ $queue == fq ]]; then queue_color=$GREEN; fi
     if [[ $auto == 1 ]]; then auto_color=$GREEN; fi
     if (( UI_COLUMNS >= 46 )); then
-        printf '  %s项目        当前值          脚本配置%s\n' "$DIM" "$PLAIN"
+        printf '\n  %s项目        当前值          脚本配置%s\n' "$DIM" "$PLAIN"
     fi
     status_row '拥塞控制' "$cc" "$persisted_cc" "$cc_color"
     status_row '默认队列' "$queue" "$persisted_queue" "$queue_color"
@@ -741,16 +741,16 @@ show_status() {
 render_menu() {
     banner
     show_status
+    printf '\n  %s网络配置%s\n' "$BOLD$CYAN" "$PLAIN"
+    printf '    %s1%s   启用 BBR + fq\n' "$CYAN" "$PLAIN"
+    printf '    %s2%s   TCP 自动调优\n' "$CYAN" "$PLAIN"
+    printf '\n  %s内核维护%s\n' "$BOLD$CYAN" "$PLAIN"
+    printf '    %s3%s   更新系统内核\n' "$CYAN" "$PLAIN"
+    printf '    %s4%s   清理旧内核\n' "$CYAN" "$PLAIN"
+    printf '\n'
     hr
-    if (( UI_COLUMNS >= 54 )); then
-        printf '  %s1%s  启用 BBR + fq          %s3%s  更新系统内核\n' "$CYAN" "$PLAIN" "$CYAN" "$PLAIN"
-        printf '  %s2%s  TCP 自动调优           %s4%s  清理旧内核\n' "$CYAN" "$PLAIN" "$CYAN" "$PLAIN"
-        printf '  %s5%s  刷新状态与网络诊断     %s0%s  退出\n' "$CYAN" "$PLAIN" "$CYAN" "$PLAIN"
-    else
-        printf '  %s1%s  启用 BBR + fq\n  %s2%s  TCP 自动调优\n' "$CYAN" "$PLAIN" "$CYAN" "$PLAIN"
-        printf '  %s3%s  更新系统内核\n  %s4%s  清理旧内核\n' "$CYAN" "$PLAIN" "$CYAN" "$PLAIN"
-        printf '  %s5%s  刷新状态与网络诊断\n  %s0%s  退出\n' "$CYAN" "$PLAIN" "$CYAN" "$PLAIN"
-    fi
+    printf '    %s5%s   刷新状态与网络诊断\n' "$CYAN" "$PLAIN"
+    printf '    %s0%s   退出\n' "$CYAN" "$PLAIN"
 }
 
 show_menu() {
@@ -766,7 +766,7 @@ show_menu() {
         if [[ -n $last_result ]]; then
             printf -v feedback '  %s%s%s\n' "$feedback_color" "$last_result" "$PLAIN"
         fi
-        printf '%s\n%s  %s›%s 请选择 [0-5] ' "$menu" "$feedback" "$CYAN" "$PLAIN"
+        printf '%s\n\n%s  %s›%s 请选择 [0-5] ' "$menu" "$feedback" "$CYAN" "$PLAIN"
         IFS= read -r choice || return 0
         last_result='' feedback_color=$CYAN
         case "$choice" in
